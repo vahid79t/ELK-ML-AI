@@ -1,0 +1,165 @@
+services:
+  setup:
+    image: elasticsearch-custom:9.1.3
+    pull_policy: never
+    user: "0"
+    cpus: 0.5
+    mem_limit: 256m
+    volumes:
+      - certs:/usr/share/elasticsearch/config/certs
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?Set ELASTIC_PASSWORD}
+      KIBANA_PASSWORD: ${KIBANA_PASSWORD:?Set KIBANA_PASSWORD}
+      CLI_JAVA_OPTS: "-Xms64m -Xmx128m"
+    command: >
+      bash -euc '
+        cd /usr/share/elasticsearch;
+
+        rm -f config/certs/.ready;
+
+        if [ ! -f config/certs/ca/ca.crt ]; then
+          bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip;
+          unzip -o config/certs/ca.zip -d config/certs;
+        fi;
+
+        if [ ! -f config/certs/es01/es01.crt ]; then
+          printf "instances:\n  - name: es01\n    dns:\n      - es01\n      - localhost\n    ip:\n      - 127.0.0.1\n" > config/certs/instances.yml;
+          bin/elasticsearch-certutil cert --silent --pem --out config/certs/certs.zip --in config/certs/instances.yml --ca-cert config/certs/ca/ca.crt --ca-key config/certs/ca/ca.key;
+          unzip -o config/certs/certs.zip -d config/certs;
+        fi;
+
+        chown -R root:root config/certs;
+        find config/certs -type d -exec chmod 750 {} \;;
+        find config/certs -type f -exec chmod 640 {} \;;
+
+        chmod 600 config/certs/ca/ca.key;
+        rm -f config/certs/ca.zip config/certs/certs.zip;
+
+        touch config/certs/.ready;
+
+        until curl -s --cacert config/certs/ca/ca.crt https://es01:9200 | grep -q "missing authentication credentials"; do
+          sleep 5;
+        done;
+
+        until curl -fsS -X POST --cacert config/certs/ca/ca.crt -u "elastic:$${ELASTIC_PASSWORD}" -H "Content-Type: application/json" https://es01:9200/_security/user/kibana_system/_password -d "{\"password\":\"$${KIBANA_PASSWORD}\"}"; do
+          sleep 5;
+        done;
+
+        echo "Setup complete";
+      '
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -f config/certs/.ready && test -f config/certs/es01/es01.key
+      interval: 10s
+      timeout: 5s
+      retries: 60
+
+  es01:
+    image: elasticsearch-custom:9.1.3
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      setup:
+        condition: service_healthy
+
+    cpus: 1.0
+    mem_limit: 896m
+
+    environment:
+      - node.name=es01
+      - cluster.name=${CLUSTER_NAME:-elastic-lab}
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - ES_JAVA_OPTS=-Xms384m -Xmx384m
+      - node.processors=1
+      - bootstrap.memory_lock=false
+
+      - xpack.ml.enabled=true
+      - xpack.ml.max_machine_memory_percent=30
+      - ingest.geoip.downloader.enabled=false
+
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=certs/es01/es01.key
+      - xpack.security.http.ssl.certificate=certs/es01/es01.crt
+      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
+
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.key=certs/es01/es01.key
+      - xpack.security.transport.ssl.certificate=certs/es01/es01.crt
+      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.transport.ssl.verification_mode=certificate
+
+      - xpack.license.self_generated.type=${LICENSE:-basic}
+
+    ports:
+      - "${ES_PORT:-9200}:9200"
+
+    volumes:
+      - certs:/usr/share/elasticsearch/config/certs:ro
+      - esdata01:/usr/share/elasticsearch/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'
+      interval: 15s
+      timeout: 10s
+      retries: 120
+      start_period: 120s
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:9.1.3
+    restart: unless-stopped
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      es01:
+        condition: service_healthy
+
+    cpus: 1.0
+    mem_limit: 896m
+
+    environment:
+      - SERVERNAME=kibana
+      - SERVER_HOST=0.0.0.0
+
+      - NODE_OPTIONS=--max-old-space-size=512
+
+      - ELASTICSEARCH_HOSTS=https://es01:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
+      - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=/certs/ca/ca.crt
+
+      - XPACK_SECURITY_ENCRYPTIONKEY=${ENCRYPTION_KEY}
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${ENCRYPTION_KEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${ENCRYPTION_KEY}
+
+      - XPACK_REPORTING_ENABLED=false
+      - TELEMETRY_ENABLED=false
+
+    ports:
+      - "${KIBANA_PORT:-5601}:5601"
+
+    volumes:
+      - certs:/certs:ro
+      - kibanadata:/usr/share/kibana/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS http://localhost:5601/api/status > /dev/null
+      interval: 30s
+      timeout: 10s
+      retries: 30
+      start_period: 300s
+
+volumes:
+  certs:
+  esdata01:
+  kibanadata:
+
+networks:
+  default:
+    name: elastic
